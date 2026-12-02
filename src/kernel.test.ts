@@ -178,7 +178,7 @@ test('the sweep does not wait for the turn it started', { timeout: 5000 }, async
   assert.equal(finished, true);
 });
 
-test('a wake that arrives mid-turn waits, and nothing is dropped', { timeout: 5000 }, async () => {
+test('a wake that arrives mid-turn waits for the lock, and nothing is dropped', { timeout: 5000 }, async () => {
   const world = makeWorld();
   const gate = makeGate();
   const opened: Observation[][] = [];
@@ -224,9 +224,11 @@ test('a wake that arrives mid-turn waits, and nothing is dropped', { timeout: 50
   await kernel.whenIdle();
 
   assert.equal(firstResult.woke, true);
-  // The queued wake drains what arrived meanwhile and opens the next turn —
-  // "the loop reads the inbox again, and if anything is left that the gate would
-  // act on, the next turn starts at once".
+  // What this pins is the lock and the drain behind it, not where an arrival is *read*:
+  // the decision here makes no second model request, so there is no round boundary for a
+  // message to join at. A turn that does make one takes the arrival into that request
+  // (`work-server.ts`, and the tests there), and a delivery with no next request to join
+  // is exactly what the queued wake below picks up.
   assert.equal(secondResult.woke, true);
   assert.equal(opened.length, 2);
   assert.equal(opened[1][0].message_id !== opened[0][0].message_id, true);
