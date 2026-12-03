@@ -53,6 +53,7 @@ import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { archiveDays, archivePlaceOf, archivedLine, readArchiveDay } from './archive.ts';
 import { agentTurnsIn } from './chain.ts';
+import { classify } from './gate.ts';
 import type { AgentIdentity } from './identity.ts';
 import {
   chatTurn,
@@ -70,6 +71,7 @@ import {
   assembleWorkPrompt,
   loadCompactArtifact,
   loadWorkArtifact,
+  workEntryLines,
   type CompactArtifact,
   type WorkArtifact,
   type WorkValues,
@@ -88,7 +90,7 @@ import { requireServedModel } from './served.ts';
 import { scanSkills, skillLinesOf } from './skills.ts';
 import type { SeekStore } from './store.ts';
 import type { Decide, HandedEntry, TurnContext } from './turn.ts';
-import type { Id, ScheduleRow, TokenUsage } from './types.ts';
+import type { Id, MessageMedia, Observation, ScheduleRow, TokenUsage } from './types.ts';
 
 /**
  * The room a bind-time prompt is measured with: an id of the width the store mints.
@@ -375,8 +377,17 @@ export async function workOverServer(
     // added rather than the last one reported.
     let spent: TokenUsage | null = null;
 
-    for (let round = 0; ; round += 1) {
+    // The rounds this turn has spent against `LOOK_ROUNDS`, and the requests it has made.
+    // Two counters because they answer two questions: the budget is about how long the
+    // turn may keep looking, and a batch that arrives mid-turn refreshes it; the request
+    // count is only ever used to name a tool answer the model gave no id for, and an id
+    // that repeated would point one answer at another answer's call.
+    let round = 0;
+    let asked = 0;
+
+    for (;;) {
       const answer = await chatTurn(server, messages, tools);
+      asked += 1;
       if (answer.usage !== null) spent = add(spent, answer.usage);
 
       // `answer.content` is deliberately unread: it is the agent's working record, and
@@ -417,10 +428,37 @@ export async function workOverServer(
         },
         ...looked.map((one, index) => ({
           role: 'tool' as const,
-          toolCallId: one.call.id ?? `call_${round}_${index}`,
+          toolCallId: one.call.id ?? `call_${asked}_${index}`,
           content: one.text,
         })),
       ];
+
+      // **The round boundary.** This round's tools have returned and the next model
+      // request has not been made, which is the one moment the ruling names for a message
+      // that arrived while the turn was working: it "joins it at the round boundary —
+      // after this round's tools return, before the next model request. Not a second turn,
+      // not an interruption of a running tool, and not held until the turn ends either"
+      // (`docs/host-rulings.md`). So the inbox is read here, and what it hands over is
+      // written into the request that follows.
+      //
+      // A turn whose last round only spoke never reaches this line — there is no next
+      // request to join — and that is not a dropped message: the delivery woke the bot, so
+      // a tick is already queued behind this turn's lock and takes it as the next turn's
+      // own entries. Nothing here is a second pending list; the inbox written at delivery
+      // *is* the queue, and this is one more reader of it.
+      const joined = await joinedMidTurn(store, context.botId);
+      if (joined.length > 0) {
+        messages = [
+          ...messages,
+          { role: 'user', content: joinedAs(store, artifact, values, context, joined) },
+        ];
+        // The one thing the ruling keeps from EMRG for injected messages: a refreshed
+        // round budget. The turn was given more to read, so it gets its looks again.
+        round = 0;
+        continue;
+      }
+
+      round += 1;
     }
 
     return spent ?? undefined;
@@ -434,6 +472,89 @@ function add(sofar: TokenUsage | null, more: TokenUsage): TokenUsage {
     input_tokens: sofar.input_tokens + more.input_tokens,
     output_tokens: sofar.output_tokens + more.output_tokens,
   };
+}
+
+/**
+ * What has arrived for this bot since the turn opened, and may join it.
+ *
+ * **Stage 0 decides this, not a rule written here.** The injected set is the fast-pass
+ * set — an @-mention, a reply to this bot, a direct message, a reminder coming due — and
+ * nothing else: a message the rules could not settle has not been read by the judgement
+ * yet, and handing it to a running turn would be the work agent answering something on a
+ * bot's behalf that no rule and no model asked it to answer.
+ *
+ * **What is not taken stays on the queue.** `drain` is the atomic take the ruling keeps
+ * from EMRG, so everything pending comes off in one step; what may not join goes back to
+ * `new`, which is `inbox.ts`'s own idiom for "still waiting" (an entry the chain wall
+ * held back is put back the same way). It is not copied and not re-created — it never
+ * left the record, so putting it back is taking a mark off, and its arrival position is
+ * still the position the queue wants it in. The tick already queued behind this turn's
+ * lock then settles it in the ordinary way, which is where a verdict is written and
+ * where the judgement is asked.
+ */
+async function joinedMidTurn(store: SeekStore, botId: Id): Promise<Observation[]> {
+  if (!store.hasPending(botId)) return [];
+
+  const taken = await store.drain(botId);
+  const joining: Observation[] = [];
+  let waiting = false;
+  for (const entry of taken) {
+    if (classify(store, botId, entry) === 'act') {
+      joining.push(entry);
+      continue;
+    }
+    entry.state = 'new';
+    waiting = true;
+  }
+  if (waiting) await store.save();
+  return joining;
+}
+
+/**
+ * The message that carries a mid-turn arrival to the model.
+ *
+ * **The artifact's own entry line, not a sentence written here.** What arrived is a
+ * message like any other, and the words for one are the file's (`workEntryLines`); the
+ * facts a line is rendered from are the ones this turn was already asked about, and the
+ * clock reading is the turn's own, so an arrival is dated against the instant the box
+ * measured rather than a second one taken mid-turn.
+ *
+ * **A picture travels the way the opening request's pictures do**: the line says one came
+ * (`{picture}`), and the bytes are parts on the same message, resolved and bounded by
+ * `messagesWithPictures`. A line announcing a picture that the request does not carry is
+ * the defect `work-v7` exists to keep out, and it would be no less a defect for arriving
+ * a round later.
+ */
+function joinedAs(
+  store: SeekStore,
+  artifact: WorkArtifact,
+  values: WorkValues,
+  context: TurnContext,
+  entries: Observation[],
+): string | TurnPart[] {
+  const now = context.box?.elapsed?.now;
+  const lines = workEntryLines(
+    artifact,
+    values,
+    entries.map((entry) => entryOf(store, values.bot, entry, now)),
+  );
+
+  const pictures: TurnPart[] = [];
+  for (const entry of entries) {
+    const media = mediaOf(store, entry);
+    if (media !== undefined) {
+      pictures.push({ type: 'picture', picture: { key: media.key, mime: media.mime } });
+    }
+  }
+  return pictures.length === 0 ? lines : [{ type: 'text', text: lines }, ...pictures];
+}
+
+/** The picture a message carried, when the entry names one that still exists. */
+function mediaOf(store: SeekStore, entry: Observation): MessageMedia | undefined {
+  if (entry.message_id === undefined || entry.room_id === undefined) return undefined;
+  return store
+    .messagesOf(entry.room_id)
+    .find((message) => message.id === entry.message_id)?.media;
 }
 
 /**

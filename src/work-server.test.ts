@@ -2073,3 +2073,184 @@ test('an edit that has nothing to change says so rather than ending the turn', a
     'the file is what it was',
   );
 });
+
+/** A look the model can make: a glob over the bot's own directory. */
+function globLook(pattern: string): unknown {
+  return { function: { name: 'glob', arguments: JSON.stringify({ pattern }) } };
+}
+
+/** Everything one request asked the model to read, as one string. */
+function readableOf(chat: Call): string {
+  const messages = chat.body.messages as {
+    role: string;
+    content: string | { type: string; text?: string }[];
+  }[];
+  return messages
+    .map((message) =>
+      typeof message.content === 'string'
+        ? message.content
+        : message.content.map((part) => part.text ?? '').join(''),
+    )
+    .join('\n');
+}
+
+/**
+ * A recorder that lets something happen while the turn is working.
+ *
+ * `when` counts the model requests that have been *answered*, so `when: 1` runs `arrive`
+ * after the request that opened the turn has come back and before the tools it asked for
+ * have finished — which is the window the ruling is about. A live room does this on its
+ * own: a person types while the bot is in the middle of a turn.
+ */
+function withDelivery(recorder: { fetch: Fetcher }, when: number, arrive: () => void): Fetcher {
+  let answered = 0;
+  return async (url, init) => {
+    const answer = await recorder.fetch(url, init);
+    if (new URL(url).pathname === '/v1/chat/completions') {
+      answered += 1;
+      if (answered === when) arrive();
+    }
+    return answer;
+  };
+}
+
+test('a message that arrives mid-turn joins the turn at the round boundary', async () => {
+  const world = makeWorld();
+  const recorder = fakeServer({
+    answers: [
+      { toolCalls: [globLook('*.md')] },
+      { toolCalls: [sayCall(world.room, 'the key rotation is the blocker')] },
+    ],
+  });
+  const decide = await workOverServer(
+    world.store,
+    world.botA,
+    serverOf({
+      fetch: withDelivery(recorder, 1, () =>
+        deliver(world.store, {
+          roomId: world.room,
+          senderId: world.me,
+          text: 'hold on, the key rotation is not done',
+          mentions: [{ id: world.botA, name: 'A' }],
+          now: '2026-10-24T00:01:00.000Z',
+        }),
+      ),
+    }),
+    { prompt: ARTIFACT },
+  );
+
+  const record = await turnWith(world, decide, await entriesOf(world, 'the batch failed'));
+
+  const chats = recorder.calls.filter((call) => call.path === '/v1/chat/completions');
+  assert.equal(chats.length, 2, 'one turn: the request that opened it, and the one it went on to make');
+  assert.doesNotMatch(readableOf(chats[0]), /key rotation is not done/, 'it did not arrive before the turn opened');
+  assert.match(
+    readableOf(chats[1]),
+    /hold on, the key rotation is not done/,
+    'the message that arrived mid-turn is in the very next request',
+  );
+  // The entry line it arrives as is the artifact's own, and it comes after the tool
+  // results — the boundary is "this round's tools returned, the next request has not been
+  // made", so it is the newest thing in the request rather than part of the opening.
+  const messages = chats[1].body.messages as { role: string; content: unknown }[];
+  assert.equal(messages.at(-1)?.role, 'user', 'it joins the turn as a new user message');
+  assert.match(String(messages.at(-1)?.content), /^\[2026-10-24T00:01:00\.000Z/);
+
+  assert.equal(record.produced.length, 1, 'and the turn carried on to answer');
+  assert.equal(world.store.hasPending(world.botA), false, 'the turn that read it consumed it');
+});
+
+test('of two messages that arrive mid-turn, only the one addressed to the bot joins the turn', async () => {
+  const world = makeWorld();
+  const recorder = fakeServer({
+    answers: [
+      { toolCalls: [globLook('*.md')] },
+      { toolCalls: [sayCall(world.room, 'nothing from me on that yet')] },
+    ],
+  });
+  const decide = await workOverServer(
+    world.store,
+    world.botA,
+    serverOf({
+      // Both land in one batch, while the turn sits between this round's tool results and
+      // its next request — the boundary the ruling names. They differ in one thing: one
+      // names the bot, so stage 0's fast pass settles it, and the other settles nothing.
+      // Handing that one to a running turn would be the work agent answering on the bot's
+      // behalf a message no rule and no model had asked it to answer.
+      fetch: withDelivery(recorder, 1, () => {
+        deliver(world.store, {
+          roomId: world.room,
+          senderId: world.me,
+          text: 'the deploy is red again',
+          now: '2026-10-24T00:01:00.000Z',
+        });
+        deliver(world.store, {
+          roomId: world.room,
+          senderId: world.me,
+          text: 'A, check the migration before you answer',
+          mentions: [{ id: world.botA, name: 'A' }],
+          now: '2026-10-24T00:01:01.000Z',
+        });
+      }),
+    }),
+    { prompt: ARTIFACT },
+  );
+
+  await turnWith(world, decide, await entriesOf(world, 'the batch failed'));
+
+  const chats = recorder.calls.filter((call) => call.path === '/v1/chat/completions');
+  assert.equal(chats.length, 2, 'one turn: the request that opened it, and the one it went on to make');
+  assert.match(
+    readableOf(chats[1]),
+    /A, check the migration before you answer/,
+    'the message that named the bot joins the running turn',
+  );
+  assert.doesNotMatch(
+    readableOf(chats[1]),
+    /the deploy is red again/,
+    'and the one nobody settled for it does not',
+  );
+
+  const waiting = world.store.pending(world.botA);
+  assert.equal(waiting.length, 1, 'it is still on the queue, not consumed by the turn it landed in');
+  assert.equal(waiting[0].verdict, undefined, 'nothing has decided about it yet');
+});
+
+test('a batch that joins mid-turn refreshes the look budget', async () => {
+  const world = makeWorld();
+  // Four looks in a row, and then the answer. Without a refreshed budget the fourth is
+  // refused — a turn may look three times — so what this measures is that being handed
+  // more to read buys the looks that reading it takes.
+  const recorder = fakeServer({
+    answers: [
+      { toolCalls: [globLook('a*')] },
+      { toolCalls: [globLook('b*')] },
+      { toolCalls: [globLook('c*')] },
+      { toolCalls: [globLook('d*')] },
+      { toolCalls: [sayCall(world.room, 'four looks and an answer')] },
+    ],
+  });
+  const decide = await workOverServer(
+    world.store,
+    world.botA,
+    serverOf({
+      fetch: withDelivery(recorder, 1, () =>
+        deliver(world.store, {
+          roomId: world.room,
+          senderId: world.me,
+          text: 'and one more thing',
+          mentions: [{ id: world.botA, name: 'A' }],
+          now: '2026-10-24T00:01:00.000Z',
+        }),
+      ),
+    }),
+    { prompt: ARTIFACT },
+  );
+
+  const record = await turnWith(world, decide, await entriesOf(world, 'the batch failed'));
+
+  const chats = recorder.calls.filter((call) => call.path === '/v1/chat/completions');
+  assert.equal(chats.length, 5, 'four looks, and the request that answered them');
+  assert.equal(record.produced.length, 1, 'the turn was not ended over the fourth look');
+  assert.match(readableOf(chats[4]), /and one more thing/, 'the arrival is still in the turn it joined');
+});

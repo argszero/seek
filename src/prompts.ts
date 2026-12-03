@@ -1041,7 +1041,37 @@ export function assembleWorkPrompt(
   // naming a field rather than a sentence about the bot. Which of them a prompt
   // actually quotes is the artifact's decision — v2 quotes three of the card's four
   // fields and never the gender.
-  const facts = {
+  const facts = factsOf(values);
+
+  // `afterSystem` opens the user turn rather than closing the system block: it is
+  // where the file says the split is, and a split taken anywhere else would hand the
+  // model a first message the artifact does not describe — the same boundary `llama.ts`
+  // measures for the watch path.
+  const out: string[] = [artifact.afterSystem];
+  for (const part of artifact.parts) {
+    // `!values[part.when]` rather than a comparison with the empty string: the
+    // calibration driver is plain `.mjs` and hands over only the facts its rows have,
+    // so a missing fact must read as absent. `fill` leaves an unknown placeholder
+    // whole, and a part rendered with `{position}` in it tells the model about a
+    // field by name.
+    if (part.when !== 'always' && !values[part.when]) continue;
+    if (part.each === 'entry') {
+      out.push(entryBlock(artifact, facts, part, values.entries));
+      continue;
+    }
+    out.push(fill(part.text, facts), part.after);
+  }
+
+  return {
+    version: artifact.version,
+    system: fill(artifact.system, facts),
+    rest: out.join(''),
+  };
+}
+
+/** Every fact a turn's values fill, so a part and its site cannot disagree. */
+function factsOf(values: WorkValues): Record<string, string> {
+  return {
     bot: values.bot,
     description: values.description,
     position: values.position,
@@ -1057,47 +1087,65 @@ export function assembleWorkPrompt(
     turns: values.turns ?? '',
     silence: values.silence ?? '',
   };
+}
 
-  // `afterSystem` opens the user turn rather than closing the system block: it is
-  // where the file says the split is, and a split taken anywhere else would hand the
-  // model a first message the artifact does not describe — the same boundary `llama.ts`
-  // measures for the watch path.
-  const out: string[] = [artifact.afterSystem];
-  for (const part of artifact.parts) {
-    // `!values[part.when]` rather than a comparison with the empty string: the
-    // calibration driver is plain `.mjs` and hands over only the facts its rows have,
-    // so a missing fact must read as absent. `fill` leaves an unknown placeholder
-    // whole, and a part rendered with `{position}` in it tells the model about a
-    // field by name.
-    if (part.when !== 'always' && !values[part.when]) continue;
-    if (part.each === 'entry') {
-      for (const entry of values.entries) {
-        out.push(
-          fill(part.text, {
-            ...facts,
-            sender: entry.sender,
-            text: entry.text,
-            at: entry.at,
-            // Always filled, with `''` for the entries that carry no picture: `fill`
-            // leaves an unknown placeholder whole, so a site left out would print
-            // `{picture}` at a model rather than say nothing.
-            picture: entry.picture === true ? (artifact.pictureLine ?? '') : '',
-            age: ageTagOf(entry.age, artifact),
-            room: roomTagOf(entry.room, artifact),
-          }),
-          part.after,
-        );
-      }
-      continue;
-    }
-    out.push(fill(part.text, facts), part.after);
+/**
+ * One part that repeats per entry, rendered for the entries it is given.
+ *
+ * Split out of `assembleWorkPrompt` because a turn has **two** moments at which it is
+ * handed entries and they are not the same list: the box it opens with, and whatever
+ * arrived while it was working and joined it at the next round boundary (`work-server.ts`).
+ * Both are the same lines to a reader — the artifact's own words for who spoke, when and
+ * what was said — and a second rendering of them is a second place the entry line could
+ * drift from the file.
+ */
+function entryBlock(
+  artifact: WorkArtifact,
+  facts: Record<string, string>,
+  part: WorkArtifact['parts'][number],
+  entries: WorkValues['entries'],
+): string {
+  const out: string[] = [];
+  for (const entry of entries) {
+    out.push(
+      fill(part.text, {
+        ...facts,
+        sender: entry.sender,
+        text: entry.text,
+        at: entry.at,
+        // Always filled, with `''` for the entries that carry no picture: `fill`
+        // leaves an unknown placeholder whole, so a site left out would print
+        // `{picture}` at a model rather than say nothing.
+        picture: entry.picture === true ? (artifact.pictureLine ?? '') : '',
+        age: ageTagOf(entry.age, artifact),
+        room: roomTagOf(entry.room, artifact),
+      }),
+      part.after,
+    );
   }
+  return out.join('');
+}
 
-  return {
-    version: artifact.version,
-    system: fill(artifact.system, facts),
-    rest: out.join(''),
-  };
+/**
+ * The entry lines alone, for a list of entries a turn is handed after it has opened.
+ *
+ * The facts a turn is being asked about — who it is, which room, the roster — are the
+ * same ones the opening prompt carried, so they come from that turn's own `values`; only
+ * the entries differ. That is what keeps a mid-turn arrival from being a second kind of
+ * line: it is the artifact's entry part, filled the way every other entry line is.
+ */
+export function workEntryLines(
+  artifact: WorkArtifact,
+  values: WorkValues,
+  entries: WorkValues['entries'],
+): string {
+  const facts = factsOf(values);
+  const out: string[] = [];
+  for (const part of artifact.parts) {
+    if (part.each !== 'entry') continue;
+    out.push(entryBlock(artifact, facts, part, entries));
+  }
+  return out.join('');
 }
 
 /** The placeholders a turn prompt may name, and what each one may appear on. */
