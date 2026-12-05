@@ -74,6 +74,12 @@
     "ui.chat.reply-hint": "在话题里回复",
     "ui.chat.reply-mention-hint": "这条回复点名谁",
     "ui.chat.replying-to": "回复 {name}",
+    "ui.chat.run-fold": {
+      "other": "{names} 之间来回 {count} 次"
+    },
+    "ui.chat.run-depth": {
+      "other": "最深离开头 {count} 跳"
+    },
     "ui.chat.room-name-hint": "可留空",
     "ui.chat.room-name": "会话名称",
     "ui.chat.room-members": "参与者",

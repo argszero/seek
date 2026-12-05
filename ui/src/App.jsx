@@ -23,6 +23,7 @@ import {
 import { peopleInRoom } from './people-in-room.mjs'
 import { roomTitle } from './room-name.mjs'
 import { roomToOpen } from './room-to-open.mjs'
+import { runsOf } from './runs.mjs'
 /**
  * Tokens are counts, so they are drawn by `Intl.NumberFormat` rather than by string
  * arithmetic: `1204` and `1,204` are the same figure and only one of them reads as one.
@@ -1584,22 +1585,47 @@ export default function App() {
               </div>
             )}
 
+            {/* **The room's rows, as `runs.mjs` reads them** (`docs/design/agent-lifecycle.md`
+                §11.7): a run the bots had with each other is one line — how many exchanges, who
+                was in it, how deep it went — and pressing it opens the run's own thread, which
+                is the panel that already draws a chain whole. A run of one message, or one a
+                person spoke in, stays as its messages: that is what this column drew before,
+                and the rule for which is which lives in `runs.mjs` rather than here. */}
             <ol className="messages">
-              {messages.map((message) => (
-                <Line
-                  key={message.id}
-                  message={message}
-                  sender={whoSaid[message.sender]}
-                  people={whoSaid}
-                  replies={repliesIn[message.chain] ?? 0}
-                  inThread={openThread !== null && message.chain === openThread}
-                  onOpen={openThreadOf}
-                  me={snap.me}
-                  actions={actions}
-                  activity={snap.activity ?? null}
-                  chip
-                />
-              ))}
+              {runsOf(messages, whoSaid).map((row) =>
+                row.kind === 'run' ? (
+                  <li key={row.chain} className="msg msg-run" data-run-fold={row.chain}>
+                    <span className="msg-av bot">{(row.names[0] ?? '').slice(0, 2)}</span>
+                    <span className="msg-body">
+                      <button
+                        className="msg-run-open"
+                        data-run-open={row.chain}
+                        aria-label={t('ui.chat.open-thread-hint')}
+                        onClick={() => openThreadOf({ chain: row.chain })}
+                      >
+                        {t('ui.chat.run-fold', { count: row.count, names: joinList(row.names) })}
+                      </button>
+                      <span className="msg-run-depth" data-run-depth={row.depth}>
+                        {t('ui.chat.run-depth', { count: row.depth })}
+                      </span>
+                    </span>
+                  </li>
+                ) : (
+                  <Line
+                    key={row.message.id}
+                    message={row.message}
+                    sender={whoSaid[row.message.sender]}
+                    people={whoSaid}
+                    replies={repliesIn[row.message.chain] ?? 0}
+                    inThread={openThread !== null && row.message.chain === openThread}
+                    onOpen={openThreadOf}
+                    me={snap.me}
+                    actions={actions}
+                    activity={snap.activity ?? null}
+                    chip
+                  />
+                ),
+              )}
               {messages.length === 0 && <li className="empty">{t('ui.chat.nothing-said')}</li>}
               <li ref={messagesEnd} aria-hidden="true" />
             </ol>
