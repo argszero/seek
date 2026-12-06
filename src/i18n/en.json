@@ -77,6 +77,14 @@
     "ui.chat.reply-hint": "Reply in thread",
     "ui.chat.reply-mention-hint": "who this reply addresses",
     "ui.chat.replying-to": "replying to {name}",
+    "ui.chat.run-fold": {
+      "one": "{count} exchange between {names}",
+      "other": "{count} exchanges between {names}"
+    },
+    "ui.chat.run-depth": {
+      "one": "{count} hop from the start of it",
+      "other": "{count} hops from the start of it"
+    },
     "ui.chat.room-name-hint": "optional",
     "ui.chat.room-name": "Room name",
     "ui.chat.room-members": "Who is in it",

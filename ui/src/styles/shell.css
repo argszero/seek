@@ -555,6 +555,15 @@ body {
    the screenshot holds — the row above it is scrolled out of the window. */
 .msg { display: flex; gap: 10px; padding: 10px 0; }
 
+/* A folded agent-to-agent run (`docs/design/agent-lifecycle.md` §11.7): one row standing where
+   the run began, saying how many exchanges it was and how deep it went, and opening the run's
+   own thread when pressed. It keeps `.msg`'s geometry so the column's rhythm does not change —
+   a fold is a summary standing in a message's place, not a different kind of row. */
+.msg-run { align-items: baseline; }
+.msg-run-open { font: inherit; color: var(--text-caption); cursor: pointer; text-align: left; background: 0 0; border: 0; padding: 0; }
+.msg-run-open:hover { color: var(--B500); }
+.msg-run-depth { margin-left: 8px; color: var(--N500); font-size: 12px; }
+
 /* The box a message sits in. Measured off the client's own screenshot: the fill is `#EBECED`,
    the words are 15px in from either side and 8px down from the top, and the box is as wide as
    its own content rather than as wide as the column — a message of six words gets a box of six
