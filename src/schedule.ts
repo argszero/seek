@@ -13,7 +13,7 @@
  * entry wakes that bot exactly as a person's message would — the schedule is a
  * **second producer of deliveries**, never a second wake source.
  *
- * Three properties are the whole of the care taken here:
+ * Four properties are the whole of the care taken here:
  *
  * - **A firing is one write, and it is idempotent.** The row leaves `pending` in
  *   the same uninterrupted step that drops the entry into the inbox, keyed by
@@ -27,6 +27,12 @@
  *   instruction, so nothing in this file touches the string.
  * - **A reminder is never displayed.** It has no room, no message and no frame;
  *   it reaches the inbox and stops there (§12). Nothing here writes a message.
+ * - **A `fired` row leaves the table a week after it fired.** The table is a
+ *   calendar every bot reads whole, so a row that has already happened costs
+ *   every `list()` and buys nothing once the delivery it became carries the same
+ *   text (§12: a `fired` row is pruned, a `cancelled` one is a tombstone and
+ *   stays). The sweep prunes, because the sweep is the one thing here that reads
+ *   the clock.
  *
  * The table is **global**: every bot reads and writes it, and nothing filters it
  * by `bot_id` — a bot can see what other bots have scheduled, which is a shared
@@ -173,6 +179,48 @@ export function fireDue(store: SeekStore, now?: string): Observation[] {
   }
 
   return delivered;
+}
+
+/**
+ * How long a fired row stays in the table after it fired.
+ *
+ * §12 says a fired row "is pruned after a while" and leaves the length open, so
+ * this is **the implementer's default rather than a number the design fixes** —
+ * the same standing §11.3 gives the two cap numbers. A week, because a week is
+ * the span a bot plans over: a reminder written for last Wednesday is one it
+ * either kept or did not, and the delivery it woke on carries that answer.
+ */
+export const FIRE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Drop the fired rows older than the retention window, and say how many went.
+ *
+ * §12's other half, and only that half: a `cancelled` row is a tombstone and
+ * stays, and a `pending` one is a promise still owed. A fired row whose
+ * `fired_at` cannot be read also stays, for the reason `fireDue` keeps a row
+ * whose `when` cannot be read — only a hand-edited file reaches that, and a row
+ * that silently vanished would be worse than one a reader can still see.
+ *
+ * Reported as a count rather than as the rows, because the caller's question is
+ * "did anything change, so do I have to save": an empty table and a table with
+ * nothing old in it are the same answer to that.
+ */
+export function pruneFired(store: SeekStore, now?: string): number {
+  const atMillis = Date.parse(now ?? new Date().toISOString());
+  const rows = store.data.schedule;
+  let gone = 0;
+  // Backwards, so a splice never shifts a row this loop has not looked at yet.
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    const row = rows[index];
+    if (row === undefined) continue;
+    if (row.state !== 'fired') continue;
+    const firedAt = Date.parse(row.fired_at ?? '');
+    if (Number.isNaN(firedAt)) continue;
+    if (atMillis - firedAt <= FIRE_RETENTION_MS) continue;
+    rows.splice(index, 1);
+    gone += 1;
+  }
+  return gone;
 }
 
 // --- The tool ---------------------------------------------------------------

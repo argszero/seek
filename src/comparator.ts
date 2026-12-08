@@ -14,7 +14,7 @@
  * > It runs on a timer; the timer's fingerprints must not reach a bot — nothing
  * > a bot sees may say "a beat happened". (§6)
  *
- * Four properties follow, and each one is a defect this file exists to keep out:
+ * Five properties follow, and each one is a defect this file exists to keep out:
  *
  * - **One timer in the process, not one per bot.** There is exactly one armed
  *   timer here whatever the roster holds: nothing in this file is keyed by
@@ -33,6 +33,11 @@
  *   re-implement the one-write idempotence or the verbatim text: it calls
  *   `fireDue` (§12 (c), (d)) and then saves once, so a row marked `fired` and
  *   the entry it produced become durable together.
+ * - **A sweep prunes too, and it prunes before it returns.** §12's other half —
+ *   a fired row goes after a week — belongs here because this is the one thing
+ *   in the process that reads the clock, and it happens before the empty-sweep
+ *   return: with every row already fired there is nothing left to deliver, so a
+ *   sweep that returned first would be exactly the sweep that never prunes.
  *
  * **What calls what.** `start()` sweeps once immediately — a row that came due
  * while the process was closed fires on the next start, once (§12 (c)) — and
@@ -41,7 +46,7 @@
  * table; `scheduleAs` already has the hook for it (`onWritten`).
  */
 
-import { fireDue } from './schedule.ts';
+import { fireDue, pruneFired } from './schedule.ts';
 import type { SeekStore } from './store.ts';
 import type { Id, Observation } from './types.ts';
 
@@ -189,21 +194,30 @@ export class ScheduleComparator {
   }
 
   /**
-   * One comparison: fire what is due, save once, hand the bots over.
+   * One comparison: prune what has aged out, fire what is due, save once, hand
+   * the bots over.
    *
-   * Nothing is written when nothing fired — an empty sweep is free, and a save
-   * per idle sweep would be the idle path §5 says does not exist.
+   * Nothing is written when a sweep neither fired nor pruned — that sweep is
+   * free, and a save per idle sweep would be the idle path §5 says does not exist.
    */
   async sweep(now?: string): Promise<Observation[]> {
     const at = now ?? this.#now();
+    // Before the return below, not after it: once every row has fired there is
+    // nothing left to deliver, and that is exactly the table that needs pruning.
+    const pruned = pruneFired(this.store, at);
     const delivered = fireDue(this.store, at);
-    if (delivered.length === 0) return delivered;
+    if (delivered.length === 0 && pruned === 0) return delivered;
 
-    this.sweeps += 1;
+    // `sweeps` stays a reading about deliveries rather than about housekeeping.
+    if (delivered.length > 0) this.sweeps += 1;
+
     // The row's state change and its entry, durable together, before anyone is
     // told they were woken: a bot must never act on a delivery a restart can
-    // take away.
+    // take away. A prune alone is saved for the same reason from the other
+    // side — a row dropped in memory only would come back on the next load.
     await this.store.save();
+
+    if (delivered.length === 0) return delivered;
 
     // Once per bot, however many of its rows fired: two reminders for one bot
     // are two entries in one inbox, not two wakes.
