@@ -557,7 +557,7 @@ The rule the implementation is checked against: **the schedule may produce deliv
 - `to` is **a bot**, never an agent — the inbox is the bot's (§3).
 - `text` is delivered **verbatim**: not summarised, not translated, not rewritten by any model on the way out. What the author wrote is what the bot reads back, and that is what makes a reminder a note to its future self rather than a fresh instruction.
 - One table, **every bot reads and writes it**, so a bot can see what other bots have scheduled. That is a shared calendar rather than a private one: nothing filters the table by `to`.
-- `state` moves once, and never backwards. A `fired` row is pruned after a while; a `cancelled` row is a tombstone, because "I had planned this and dropped it" is information its author may want back.
+- `state` moves once, and never backwards. A `fired` row is pruned a week after it fired; a `cancelled` row is a tombstone, because "I had planned this and dropped it" is information its author may want back. The week is the implementer's default rather than the host's — what the design fixes is that a fired row goes, not how long it waits — because a week is the span a bot plans over: this table is a calendar every bot reads whole, and the long record is the diary and the archive beside it.
 
 ### The tool
 
@@ -575,7 +575,7 @@ A firing is **one write, and it is idempotent**: the row's `state` becomes `fire
 
 **This does not break "all interaction shows up in IM":** that rule is about how the bot reaches *other principals*, and a reminder reaches nobody. There is no second party to show it to. Putting it in a room would invent one — a system line addressed to everyone in a room, describing a note one bot left for itself.
 
-**The cost**: the interface shows **an effect without its cause**. A bot that speaks at 09:00 because of a note it wrote yesterday looks unmotivated on screen, and a user cannot tell "it kept a promise" from "it decided to talk". That is the same shape of cost as the watch side's withheld reasoning (§4), and the same answer applies: **it is recoverable by reading, not by showing**. The schedule row and the turn that fired it are both on the record, so *"why did it say that just now"* has an answer; the transcript simply does not volunteer it.
+**The cost**: the interface shows **an effect without its cause**. A bot that speaks at 09:00 because of a note it wrote yesterday looks unmotivated on screen, and a user cannot tell "it kept a promise" from "it decided to talk". That is the same shape of cost as the watch side's withheld reasoning (§4), and the same answer applies: **it is recoverable by reading, not by showing**. The delivery a row becomes carries the row's `id` and its text, and the turn that fired it is on the record, so *"why did it say that just now"* has an answer even once the row itself has been pruned; the transcript simply does not volunteer it.
 
 ### What it costs
 

@@ -8,11 +8,15 @@ import {
   type Timers,
 } from './comparator.ts';
 import { makeWorld } from './fixtures.ts';
-import { addRow, listRows, scheduleAs } from './schedule.ts';
+import { addRow, cancelRow, listRows, scheduleAs } from './schedule.ts';
 
 const MORNING = '2026-10-24T08:00:00.000Z';
 const NOON = '2026-10-24T12:00:00.000Z';
 const TOMORROW = '2026-10-25T08:00:00.000Z';
+/** Nine days after `NOON`: past the week a fired row is kept for. */
+const PAST_THE_WEEK = '2026-11-02T12:00:00.000Z';
+/** Still ahead of `PAST_THE_WEEK`, so a sweep then owes it and fires nothing. */
+const NEXT_MONTH = '2026-12-01T08:00:00.000Z';
 
 /**
  * Timers a test drives by hand: nothing in this suite waits on wall time.
@@ -311,4 +315,101 @@ test('the delay is never negative when a row is already due', () => {
 
   assert.equal(msUntilDue(world.store, NOON), 0);
   assert.equal(nextDueAt(world.store), Date.parse(MORNING));
+});
+
+test('a fired row leaves the table after a week, and nothing else leaves with it', async () => {
+  const world = makeWorld();
+  // One of each thing the table can hold, written at the same instant.
+  addRow(world.store, { botId: world.botA, when: MORNING, text: 'it happened', now: MORNING });
+  const dropped = addRow(world.store, {
+    botId: world.botA,
+    when: MORNING,
+    text: 'I dropped this',
+    now: MORNING,
+  });
+  cancelRow(world.store, dropped.id);
+  addRow(world.store, { botId: world.botB, when: NEXT_MONTH, text: 'still owed', now: MORNING });
+  // Only reachable from a hand-edited file, exactly like a `when` that cannot be
+  // read: a fired row that does not say when it fired is kept rather than swept
+  // away on a guess.
+  world.store.data.schedule.push({
+    id: 'sc_handwritten',
+    bot_id: world.botA,
+    when: MORNING,
+    text: 'fired, when?',
+    state: 'fired',
+    created_at: MORNING,
+  });
+
+  const woken: string[][] = [];
+  const saved = { count: 0 };
+  const { comparator } = makeComparator(world, {
+    at: NOON,
+    onDelivered: (botIds) => {
+      woken.push(botIds);
+    },
+    saved,
+  });
+
+  // The due row fires and nothing is old enough to go: pruning is about age, not
+  // about having fired.
+  await comparator.sweep(NOON);
+  assert.deepEqual(
+    listRows(world.store)
+      .map((row) => row.text)
+      .sort(),
+    ['I dropped this', 'fired, when?', 'it happened', 'still owed'],
+  );
+
+  const delivered = await comparator.sweep(PAST_THE_WEEK);
+
+  // §12: a fired row is pruned, a cancelled one is a tombstone and a pending one
+  // is a promise still owed — and a row that cannot say when it fired is kept.
+  assert.deepEqual(
+    listRows(world.store)
+      .map((row) => row.text)
+      .sort(),
+    ['I dropped this', 'fired, when?', 'still owed'],
+  );
+
+  // A prune is housekeeping, not a delivery: nobody is woken for it...
+  assert.deepEqual(delivered, []);
+  assert.deepEqual(woken, [[world.botA]]);
+  // ...and it is still written down, so the row does not come back on the next
+  // load. One save for the sweep that fired, one for the sweep that pruned.
+  assert.equal(saved.count, 2);
+});
+
+test('a sweep that fires and prunes does both in the one pass', async () => {
+  const world = makeWorld();
+  addRow(world.store, { botId: world.botA, when: MORNING, text: 'long gone', now: MORNING });
+  const saved = { count: 0 };
+  const woken: string[][] = [];
+  const { comparator } = makeComparator(world, {
+    at: NOON,
+    onDelivered: (botIds) => {
+      woken.push(botIds);
+    },
+    saved,
+  });
+
+  await comparator.sweep(NOON);
+  assert.equal(saved.count, 1);
+
+  // A row that came due while the first one was being pruned: the same sweep has
+  // to deliver it and drop the old one, because §12's two halves are one pass.
+  addRow(world.store, { botId: world.botB, when: NOON, text: 'overdue', now: NOON });
+  const delivered = await comparator.sweep(PAST_THE_WEEK);
+
+  assert.deepEqual(
+    delivered.map((entry) => entry.text),
+    ['overdue'],
+  );
+  assert.deepEqual(
+    listRows(world.store).map((row) => `${row.state}: ${row.text}`),
+    ['fired: overdue'],
+  );
+  assert.deepEqual(woken, [[world.botA], [world.botB]]);
+  // One save for the whole sweep, not one for each thing it did.
+  assert.equal(saved.count, 2);
 });
