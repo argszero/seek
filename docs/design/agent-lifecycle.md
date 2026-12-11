@@ -174,15 +174,14 @@ Appended one entry at a time, **never processed by a model**:
 ```json
 { "id": "...", "room": "oc_...", "msg": "om_...", "ts": 1698123456789,
   "sender": "ou_...", "fromAgent": "agent_id|null",
-  "kind": "text|image|file|toolcard|system|reminder",
+  "kind": "mention|reply|direct|message|reminder",
   "text": "……",
-  "hints": { "mentionsMe": false, "asksQuestion": true, "repliesToMe": false,
-             "keywordHit": ["release", "schedule"], "roomTemperature": "busy" },
+  "hints": { "mentionsMe": false, "repliesToMe": false, "direct": false },
   "state": "new" }
 ```
 
 - **Every entry is a delivery, and deliveries have two producers**: a message from a person or another bot, or a schedule row coming due (§12). Either way one entry lands in one inbox and the tick that follows is the same tick. An entry is never synthesised by the loop to give itself something to judge.
-- `hints` are scored **by the producer, not by a model**: @ detection, question marks, whether it replies to me, keyword matches, message density. All of it is string and counting work that costs nothing.
+- `hints` are scored **by the producer, not by a model**: three booleans — this bot's id found in the message's `mentions[]`, whether the message answers something this bot said, and whether the room holds exactly this bot and the sender. All of it is one array scan and two comparisons, work that costs nothing. A fourth, `chainBlocked`, is added only on the entries §11.4's wall holds back, and `kind` is the band those booleans pick — `mention`, `reply`, `direct`, `message`, or the `reminder` a schedule row carries.
 - **`mentionsMe` and `repliesToMe` are bot-level facts.** They are computed once, when the message lands, against the bot — not per agent. No agent scans a room for its own name, and the watch side could not: it is not addressable, so "an @ to me" is a question only the bot can answer. That is what makes stage 0's fast-pass a rule rather than a model call.
 - **`mentionsMe` is derived, not stored on the message.** The message carries Feishu's own field, `mentions[]` — the principals it names, `{id, name}` each — and that is the only stored form. Delivery finds **this bot's id** in that array and records the boolean here, on this bot's entry. Nothing in `hints` is ever written back onto the message, and the next bot derives its own answer from the same bytes.
 - State machine: `new → watched (act | ignore | snooze | keep) → consumed`; `snooze` carries a condition. An entry that stage 0 fast-passes skips `watched` and goes `new → consumed`, including one injected into a turn already running (§4).
@@ -348,7 +347,7 @@ never `tools run → the message interrupts`, and never `the turn ends → a new
 
 ### Concurrency
 
-A bot runs exactly **one** stage 2 at a time — one turn, held by a lock. When several rooms want it at once, the entries wait in the inbox, ordered: @-mention > someone waiting for an answer > high salience > the room it has been silent in the longest.
+A bot runs exactly **one** stage 2 at a time — one turn, held by a lock. When several rooms want it at once, its entries do not compete: the tick takes the whole waiting queue in one synchronous pass, in the order the entries landed, and the bot answers across those rooms from that one turn. Nothing ranks one room's entry above another's, and nothing needs to — the queue is emptied before the turn starts, and an entry that lands mid-turn is taken at the next round boundary (above).
 The reason is not performance but **identity consistency**: two parallel conversations would make its persona and memory fight each other.
 
 ---
