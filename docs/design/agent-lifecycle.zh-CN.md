@@ -172,15 +172,14 @@ Agent                                   ← 可运行件，不是进程
 ```json
 { "id": "...", "room": "oc_...", "msg": "om_...", "ts": 1698123456789,
   "sender": "ou_...", "fromAgent": "agent_id|null",
-  "kind": "text|image|file|toolcard|system|reminder",
+  "kind": "mention|reply|direct|message|reminder",
   "text": "……",
-  "hints": { "mentionsMe": false, "asksQuestion": true, "repliesToMe": false,
-             "keywordHit": ["release", "schedule"], "roomTemperature": "busy" },
+  "hints": { "mentionsMe": false, "repliesToMe": false, "direct": false },
   "state": "new" }
 ```
 
 - **每一条都是投递，而投递有两个生产者**：人或别的 bot 发来的消息，或者一行排程到期（§12）。两条路都是往一个收件箱落一条，后面发生的是同一个 tick。条目永不由循环凭空合成，来给自己找东西判。
-- `hints` 由**生产者算，不是模型算**：@ 检测、问号、是否回复我、关键词命中、消息密度。全是字符串和计数工作，不花钱。
+- `hints` 由**生产者算，不是模型算**：三个布尔值——在消息的 `mentions[]` 里找到本 bot 的 id、这条消息是否在回答本 bot 说过的话、房间里是否只有本 bot 和发送者。全是一次数组扫描加两次比较，不花钱。第四个 `chainBlocked` 只加在 §11.4 那道墙拦下的条目上；`kind` 就是这几个布尔值挑出的那一档——`mention`、`reply`、`direct`、`message`，以及排程行带来的 `reminder`。
 - **`mentionsMe` 和 `repliesToMe` 是 bot 层的事实。** 它们在消息落地时按 bot 算一次，不按 agent 算。没有 agent 去房间里扫自己的名字，watch 那侧也做不到：它不可被寻址，所以「有人 @ 我」只有 bot 能回答。这就是第 0 段的快通道是一条规则而不是一次模型调用的原因。
 - **`mentionsMe` 是推导出来的，不存到消息上。** 消息带的是飞书那个字段 `mentions[]`——它点到的人，各是 `{id, name}`——那是唯一被存的形态。投递时在那个数组里找**本 bot 的 id**，把布尔值记在这里、记在这只 bot 的条目上。`hints` 里的任何东西都不会写回消息，下一只 bot 从同一串字节推导它自己的答案。
 - 状态机：`new → watched（act | ignore | snooze | keep）→ consumed`；`snooze` 带条件。被第 0 段快通道放行的条目跳过 `watched`，直接 `new → consumed`，包括被注进一个已经在跑的 turn 的那种（§4）。
@@ -339,7 +338,7 @@ bot 的循环，每次 tick：
 
 ### 并发
 
-一个 bot 同时只跑**一个**第二段——一个 turn，一把锁持有。几个房间同时要它的时候，条目在收件箱里等着，按这个顺序：@ 我 > 有人在等回答 > 显著度高 > 它沉默最久的房间。
+一个 bot 同时只跑**一个**第二段——一个 turn，一把锁持有。几个房间同时要它的时候，那些条目之间并不排队竞争：tick 一次同步取走整个待处理的队列，按条目落地的顺序，它在这一个 turn 里跨这些房间作答。没有谁把某个房间的条目排在另一个房间前面，也不必排——队列在 turn 开始之前就被取空了；turn 进行中到的条目在下一个轮边界被取走（同上）。
 理由不是性能，而是**身份一致性**：两段并行的对话会让它的人设和记忆互相打架。
 
 ---
