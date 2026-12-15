@@ -404,6 +404,20 @@ export type ObservationKind =
 export type Verdict = 'ignore' | 'snooze' | 'keep' | 'act';
 
 /**
+ * What a `snooze` waits on (`agent-lifecycle.md` §3: "`snooze` carries a
+ * condition").
+ *
+ * The one condition anything writes today is the time one: §12 retires the
+ * time-shaped snooze by letting a row of the schedule table stand for it, so
+ * the condition is that row's id and the entry comes back when the row fires.
+ * Reading the row is reading the record — no clock is consulted here.
+ */
+export interface SnoozeCondition {
+  /** The schedule row whose firing puts the entry back on the queue (§12). */
+  schedule_id: Id;
+}
+
+/**
  * Where an observation stands in the bot's queue (`agent-lifecycle.md` §3).
  *
  * Two states, not three: `watched` is `verdict` (see `Observation.verdict`) and
@@ -481,9 +495,10 @@ export interface Observation {
    * reply, a direct message, a reminder coming due — consumes the entry without
    * asking the watch agent (§4), so an entry settled that way carries no verdict
    * and no reason. Absent therefore means *nothing judged this*, never *the
-   * judgement had nothing to say*. A rule never writes one either: the only
-   * writers are `gate.ts` for a decision read off the hints and `watch.ts` for
-   * one that came back from the judgement.
+   * judgement had nothing to say*. A rule never writes one either: the writers
+   * are `gate.ts` for a decision read off the hints, `watch.ts` for one that
+   * came back from the judgement, and `inbox.ts` for the `snooze` a turn's own
+   * reminder produces (§4, §12).
    *
    * **It does not cross into the work agent's context**, for the reason the
    * reason doesn't: the copy handed to a turn is `HandedEntry` in `turn.ts`,
@@ -509,6 +524,13 @@ export interface Observation {
    * settled has a verdict and no reason.
    */
   reason?: string;
+  /**
+   * What a `snooze` waits on, and on a `snooze` alone (`agent-lifecycle.md` §3).
+   *
+   * Written by the loop beside the verdict, in the same step: a verdict that
+   * says "later" with no condition is an entry nothing can bring back.
+   */
+  snooze?: SnoozeCondition;
 }
 
 // --- The rest of the shapes are fixed by the design, and every one of them is
