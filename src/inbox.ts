@@ -104,6 +104,12 @@ export class InboxLoop {
    * the remainder only, and open a turn only if something still acts.
    */
   async tick(botId: Id): Promise<TickResult> {
+    // §12: "when it fires the original entry comes back." A snoozed entry was
+    // consumed by the tick that snoozed it, so the row's own state is what puts
+    // it back — checked here, before the emptiness test, because a tick whose
+    // only arrival is a returning entry is exactly the tick this is for.
+    await this.releaseSnoozed(botId);
+
     if (!this.store.hasPending(botId)) {
       return { woke: false, entries: [], drained: [], settled: undefined };
     }
@@ -155,7 +161,70 @@ export class InboxLoop {
     }
 
     this.turns += 1;
+    // What the schedule table held before the turn ran. A row it holds
+    // afterwards that it did not hold before was written inside the turn, and
+    // that is the evidence §4 writes `snooze` from — the judgement cannot be
+    // asked it, because `act` and `ignore` are the whole of what it can answer.
+    const rowsBefore = new Set(this.store.data.schedule.map((row) => row.id));
     await this.run(acting);
+    await this.snoozeOn(botId, acting, rowsBefore);
     return { woke: true, entries: acting, drained: consumed, settled };
+  }
+
+  /**
+   * §4: `snooze` is the loop's to write, and it writes it when the turn it
+   * opened leaves itself a reminder.
+   *
+   * The round the loop opened is the round the bot said "not now, later" about,
+   * and the row the turn wrote is the condition it waits on. Nothing here reads
+   * the model's answer or asks what time it is: the row is on the record.
+   */
+  async snoozeOn(botId: Id, entries: Observation[], rowsBefore: Set<Id>): Promise<void> {
+    // Another bot's reminder is not this bot's snooze, and a row that was already
+    // there is not this turn's doing. The soonest row is the one the round waits
+    // on; the tie-break is the id, so two rows due at one instant still pick the
+    // same one on every run.
+    const written = this.store.data.schedule
+      .filter((row) => !rowsBefore.has(row.id) && row.bot_id === botId)
+      .sort((a, b) => a.when.localeCompare(b.when) || a.id.localeCompare(b.id));
+    const row = written[0];
+    if (row === undefined) return;
+
+    let wrote = false;
+    for (const entry of entries) {
+      // A reminder is the vehicle of a condition rather than something to
+      // reconsider: it has no room and no message, and the row the turn just
+      // wrote already is its way back.
+      if (entry.kind === 'reminder') continue;
+      entry.verdict = 'snooze';
+      entry.snooze = { schedule_id: row.id };
+      wrote = true;
+    }
+    if (wrote) await this.store.save();
+  }
+
+  /**
+   * §12: "when it fires the original entry comes back."
+   *
+   * The entry a `snooze` was written on left the queue — `drain` consumed it — so
+   * nothing else puts it back. The condition is the row's state, and once the
+   * row is `fired` the entry goes back to waiting with the verdict and the
+   * condition cleared: a waiting entry still carrying a verdict would be a
+   * `watched` that `new` contradicts (§3: the middle state *is* the verdict).
+   */
+  async releaseSnoozed(botId: Id): Promise<void> {
+    let released = false;
+    for (const entry of this.store.inbox(botId)) {
+      if (entry.verdict !== 'snooze') continue;
+      const condition = entry.snooze;
+      if (condition === undefined) continue;
+      const row = this.store.data.schedule.find((own) => own.id === condition.schedule_id);
+      if (row === undefined || row.state !== 'fired') continue;
+      entry.state = 'new';
+      delete entry.verdict;
+      delete entry.snooze;
+      released = true;
+    }
+    if (released) await this.store.save();
   }
 }

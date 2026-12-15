@@ -5,6 +5,7 @@ import { AGENT_TURN_CAP } from './chain.ts';
 import { deliver } from './delivery.ts';
 import { makeWorld } from './fixtures.ts';
 import { InboxLoop } from './inbox.ts';
+import { addRow, fireDue } from './schedule.ts';
 import { say } from './say.ts';
 import { SeekStore } from './store.ts';
 import { runTurn } from './turn.ts';
@@ -445,4 +446,76 @@ test('an entry the chain wall held back is not reported as consumed', async () =
   // nothing has been decided about it, only postponed.
   assert.deepEqual(result.drained, []);
   assert.equal(world.store.inbox(world.botB)[0].message_id, answer.id);
+});
+
+test('a turn that leaves itself a reminder snoozes the entries it was opened with', async () => {
+  const world = makeWorld();
+  deliver(world.store, { roomId: world.room, senderId: world.me, text: 'anyone around' });
+
+  const loop = new InboxLoop(
+    world.store,
+    () => {
+      // What the `schedule` tool does inside a turn: one row, for this bot.
+      addRow(world.store, {
+        botId: world.botA,
+        when: '2026-10-24T00:05:00.000Z',
+        text: 'come back to this',
+        createdBy: world.agentA2,
+        now: '2026-10-24T00:00:00.000Z',
+      });
+    },
+    judgeActs,
+  );
+
+  const result = await loop.tick(world.botA);
+  assert.equal(result.woke, true);
+
+  const entry = world.store.inbox(world.botA)[0];
+  const row = world.store.data.schedule[0];
+  assert.equal(entry.verdict, 'snooze');
+  assert.deepEqual(entry.snooze, { schedule_id: row.id });
+  // Off the queue while it waits: the condition, not the next tick, is what
+  // brings it back.
+  assert.equal(world.store.hasPending(world.botA), false);
+});
+
+test('when the row a snooze waits on fires, the original entry comes back', async () => {
+  const world = makeWorld();
+  deliver(world.store, { roomId: world.room, senderId: world.me, text: 'anyone around' });
+
+  const asked: Observation[][] = [];
+  const loop = new InboxLoop(
+    world.store,
+    () => {
+      if (world.store.data.schedule.length > 0) return;
+      addRow(world.store, {
+        botId: world.botA,
+        when: '2026-10-24T00:05:00.000Z',
+        text: 'come back to this',
+        createdBy: world.agentA2,
+        now: '2026-10-24T00:00:00.000Z',
+      });
+    },
+    (_botId, entries) => {
+      asked.push(entries);
+      return entries;
+    },
+  );
+
+  await loop.tick(world.botA);
+  const snoozed = world.store.inbox(world.botA)[0];
+  assert.equal(snoozed.verdict, 'snooze');
+  assert.equal(world.store.hasPending(world.botA), false);
+
+  // The row comes due: its own reminder is delivered, and the entry waiting on
+  // it is back on the queue with nothing of the answered `snooze` left on it.
+  assert.equal(fireDue(world.store, '2026-10-24T00:05:00.000Z').length, 1);
+
+  const second = await loop.tick(world.botA);
+  assert.equal(second.woke, true);
+  assert.equal(second.entries.length, 2, 'the reminder and the returning entry');
+  assert.equal(snoozed.verdict, undefined);
+  assert.equal(snoozed.snooze, undefined);
+  assert.equal(asked.length, 2);
+  assert.ok(asked[1].includes(snoozed), 'the returning entry was judged again');
 });
